@@ -30,19 +30,25 @@ type createOrderRequest struct {
 		Email string `json:"email"`
 		Phone string `json:"phone"`
 	} `json:"customer"`
-	Amount      int64       `json:"amount"`
-	Currency    string      `json:"currency"`
-	Description string      `json:"description"`
-	Items       []orderItem `json:"items,omitempty"`
+	Amount           int64       `json:"amount"`
+	Currency         string      `json:"currency"`
+	Description      string      `json:"description"`
+	Items            []orderItem `json:"items,omitempty"`
+	PromoCode        string      `json:"promoCode,omitempty"`
+	SubscriptionPlan string      `json:"subscriptionPlan,omitempty"`
 }
 
 type orderResponse struct {
-	OrderNumber string    `json:"orderNumber"`
-	Amount      int64     `json:"amount"`
-	Currency    string    `json:"currency"`
-	Status      string    `json:"status"`
-	Description string    `json:"description,omitempty"`
-	CreatedAt   time.Time `json:"createdAt"`
+	OrderNumber      string    `json:"orderNumber"`
+	Amount           int64     `json:"amount"`
+	Subtotal         int64     `json:"subtotal,omitempty"`
+	DiscountAmount   int64     `json:"discountAmount"`
+	PromoCode        string    `json:"promoCode,omitempty"`
+	SubscriptionPlan string    `json:"subscriptionPlan,omitempty"`
+	Currency         string    `json:"currency"`
+	Status           string    `json:"status"`
+	Description      string    `json:"description,omitempty"`
+	CreatedAt        time.Time `json:"createdAt"`
 }
 
 type apiError struct {
@@ -60,6 +66,11 @@ func (req *createOrderRequest) validate() error {
 	req.Customer.Phone = strings.TrimSpace(req.Customer.Phone)
 	req.Currency = strings.ToUpper(strings.TrimSpace(req.Currency))
 	req.Description = strings.TrimSpace(req.Description)
+	req.PromoCode = normalizeCode(req.PromoCode)
+	req.SubscriptionPlan = normalizeCode(req.SubscriptionPlan)
+	if len(req.PromoCode) > 32 {
+		return errors.New("promoCode must be at most 32 characters")
+	}
 
 	if req.Customer.Name == "" || len(req.Customer.Name) > 120 {
 		return errors.New("customer.name is required and must be at most 120 characters")
@@ -75,6 +86,9 @@ func (req *createOrderRequest) validate() error {
 		return errors.New("customer.phone must be at most 32 characters")
 	}
 	if err := validateItems(req.Items, req.Amount); err != nil {
+		return err
+	}
+	if err := validateSubscription(req); err != nil {
 		return err
 	}
 	if req.Currency == "" {
@@ -134,6 +148,10 @@ func createOrderHandler(pool *pgxpool.Pool) http.HandlerFunc {
 		}
 
 		response, status, err := persistOrder(r.Context(), pool, key, requestHash, req)
+		if errors.Is(err, errInvalidPromo) {
+			writeAPIError(w, http.StatusUnprocessableEntity, "invalid_promo", err.Error())
+			return
+		}
 		if errors.Is(err, errIdempotencyConflict) {
 			writeAPIError(w, http.StatusConflict, "idempotency_conflict", "Idempotency-Key was already used with a different request")
 			return
@@ -201,6 +219,15 @@ func persistOrder(ctx context.Context, pool *pgxpool.Pool, key, requestHash stri
 		return orderResponse{}, 0, err
 	}
 
+	discount, err := loadDiscount(ctx, tx, req.PromoCode, req.Amount)
+	if err != nil {
+		return orderResponse{}, 0, err
+	}
+	var subscriptionDays any
+	if req.SubscriptionPlan != "" {
+		subscriptionDays = kpiDays
+	}
+
 	var customerID string
 	err = tx.QueryRow(ctx, `
 		INSERT INTO customers (full_name, email, phone)
@@ -226,12 +253,13 @@ func persistOrder(ctx context.Context, pool *pgxpool.Pool, key, requestHash stri
 	var orderID string
 	var response orderResponse
 	err = tx.QueryRow(ctx, `
-		INSERT INTO orders (order_number, customer_id, amount, currency, status, description, customer_snapshot)
-		VALUES ($1, $2, $3, $4, 'pending', NULLIF($5, ''), $6)
-		RETURNING id, order_number, amount, currency, status, COALESCE(description, ''), created_at
-	`, orderNumber, customerID, req.Amount, req.Currency, req.Description, snapshot).Scan(
+		INSERT INTO orders (order_number, customer_id, amount, currency, status, description, customer_snapshot, subtotal, discount_amount, promo_code, subscription_plan, subscription_days)
+		VALUES ($1, $2, $3, $4, 'pending', NULLIF($5, ''), $6, $7, $8, NULLIF($9, ''), NULLIF($10, ''), $11)
+		RETURNING id, order_number, amount, currency, status, COALESCE(description, ''), created_at, subtotal, discount_amount, COALESCE(promo_code, ''), COALESCE(subscription_plan, '')
+	`, orderNumber, customerID, req.Amount-discount, req.Currency, req.Description, snapshot, req.Amount, discount, req.PromoCode, req.SubscriptionPlan, subscriptionDays).Scan(
 		&orderID, &response.OrderNumber, &response.Amount, &response.Currency,
 		&response.Status, &response.Description, &response.CreatedAt,
+		&response.Subtotal, &response.DiscountAmount, &response.PromoCode, &response.SubscriptionPlan,
 	)
 	if err != nil {
 		return orderResponse{}, 0, err
@@ -270,12 +298,14 @@ func getOrderHandler(pool *pgxpool.Pool) http.HandlerFunc {
 		orderNumber := chi.URLParam(r, "orderNumber")
 		var response orderResponse
 		err := pool.QueryRow(r.Context(), `
-			SELECT order_number, amount, currency, status, COALESCE(description, ''), created_at
+			SELECT order_number, amount, currency, status, COALESCE(description, ''), created_at,
+			       subtotal, discount_amount, COALESCE(promo_code, ''), COALESCE(subscription_plan, '')
 			FROM orders
 			WHERE order_number = $1
 		`, orderNumber).Scan(
 			&response.OrderNumber, &response.Amount, &response.Currency,
 			&response.Status, &response.Description, &response.CreatedAt,
+			&response.Subtotal, &response.DiscountAmount, &response.PromoCode, &response.SubscriptionPlan,
 		)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeAPIError(w, http.StatusNotFound, "order_not_found", "Order was not found")
