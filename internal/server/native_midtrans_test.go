@@ -16,3 +16,22 @@ func TestVerifiedPromoAmount(t *testing.T) {
 		t.Fatal("incorrect original amount accepted")
 	}
 }
+
+func TestSuccessfulSubscriptionPayment(t *testing.T) {
+	for _, tc := range []struct {
+		status, fraud, method string
+		want                  bool
+	}{
+		{"settlement", "", "credit_card", true},
+		{"capture", "accept", "credit_card", true},
+		{"capture", "challenge", "credit_card", false},
+		{"pending", "", "credit_card", false},
+		{"refund", "", "credit_card", false},
+		{"settlement", "", "bank_transfer", false},
+	} {
+		n := midtransNotice{TransactionID: "test-id", Status: tc.status, Fraud: tc.fraud, PaymentType: tc.method}
+		if got := successfulSubscriptionPayment(n); got != tc.want {
+			t.Fatalf("status %s fraud %s method %s: got %v", tc.status, tc.fraud, tc.method, got)
+		}
+	}
+}

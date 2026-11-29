@@ -81,13 +81,14 @@ func (s snapClient) request(ctx context.Context, method, endpoint string, body a
 }
 
 type paymentResponse struct {
-	PaymentID   string `json:"paymentId"`
-	OrderNumber string `json:"orderNumber"`
-	Status      string `json:"status"`
-	Amount      int64  `json:"amount,omitempty"`
-	PromoCode   string `json:"promoCode,omitempty"`
-	SnapToken   string `json:"snapToken,omitempty"`
-	RedirectURL string `json:"redirectUrl,omitempty"`
+	PaymentID    string              `json:"paymentId"`
+	OrderNumber  string              `json:"orderNumber"`
+	Status       string              `json:"status"`
+	Amount       int64               `json:"amount,omitempty"`
+	PromoCode    string              `json:"promoCode,omitempty"`
+	SnapToken    string              `json:"snapToken,omitempty"`
+	RedirectURL  string              `json:"redirectUrl,omitempty"`
+	Subscription *nativeSubscription `json:"subscription,omitempty"`
 }
 
 func registerPaymentRoutes(r chi.Router, pool *pgxpool.Pool) {
@@ -215,9 +216,6 @@ func registerPaymentRoutes(r chi.Router, pool *pgxpool.Pool) {
 		s.refund(w, r, pool)
 	})
 	r.Get("/orders/{orderNumber}/refunds", listRefunds(pool))
-	r.Post("/orders/{orderNumber}/subscription", func(w http.ResponseWriter, r *http.Request) {
-		s.createNativeSubscription(w, r, pool)
-	})
 	r.Get("/orders/{orderNumber}/subscription", func(w http.ResponseWriter, r *http.Request) {
 		s.nativeSubscriptionStatus(w, r, pool)
 	})
@@ -338,6 +336,14 @@ func (s snapClient) webhook(w http.ResponseWriter, r *http.Request, pool *pgxpoo
 		return
 	}
 	if tag.RowsAffected() == 0 {
+		// Release the payment lock before attempting subscription registration.
+		if err := tx.Commit(ctx); err != nil {
+			writeAPIError(w, 500, "database_error", "Unable to commit notification")
+			return
+		}
+		if successfulSubscriptionPayment(n) {
+			s.ensureNativeSubscription(ctx, pool, n)
+		}
 		writeJSON(w, 200, map[string]string{"status": "duplicate"})
 		return
 	}
@@ -365,6 +371,9 @@ func (s snapClient) webhook(w http.ResponseWriter, r *http.Request, pool *pgxpoo
 	if err != nil || tx.Commit(ctx) != nil {
 		writeAPIError(w, 500, "database_error", "Unable to commit notification")
 		return
+	}
+	if orderState == "paid" && successfulSubscriptionPayment(n) {
+		s.ensureNativeSubscription(ctx, pool, n)
 	}
 	writeJSON(w, 200, map[string]string{"status": "ok"})
 }
@@ -442,6 +451,9 @@ func (s snapClient) refreshPayment(w http.ResponseWriter, r *http.Request, pool 
 		return
 	}
 	p.Status, p.Amount, p.PromoCode = next, amount, promoCode
+	if orderState == "paid" && successfulSubscriptionPayment(n) {
+		p.Subscription = s.ensureNativeSubscription(ctx, pool, n)
+	}
 	writeJSON(w, 200, p)
 }
 

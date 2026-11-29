@@ -77,84 +77,99 @@ func verifiedPromoAmount(n midtransNotice, original, current int64, state string
 }
 
 type nativeSubscription struct {
-	ID     string `json:"id"`
+	ID     string `json:"id,omitempty"`
 	Status string `json:"status"`
 }
 
-func (s snapClient) createNativeSubscription(w http.ResponseWriter, r *http.Request, pool *pgxpool.Pool) {
+// ensureNativeSubscription runs only after the initial payment was independently
+// verified and committed. The unique order_id reservation prevents double
+// registration even when a webhook and a browser refresh arrive concurrently.
+func (s snapClient) ensureNativeSubscription(ctx context.Context, pool *pgxpool.Pool, n midtransNotice) *nativeSubscription {
 	if !nativeLabEnabled() {
-		writeAPIError(w, 403, "lab_only", "Recurring is available in the local Sandbox lab only")
-		return
+		return nil
 	}
-	ctx := r.Context()
-	number := chi.URLParam(r, "orderNumber")
 	var oid, state string
-	var start time.Time
-	err := pool.QueryRow(ctx, "SELECT id,status,recurring_start_at FROM orders WHERE order_number=$1 AND recurring_requested", number).Scan(&oid, &state, &start)
-	if errors.Is(err, pgx.ErrNoRows) {
-		writeAPIError(w, 404, "subscription_not_requested", "Order has no recurring consent")
-		return
+	var start *time.Time
+	var recurring bool
+	err := pool.QueryRow(ctx, "SELECT id,status,recurring_requested,recurring_start_at FROM orders WHERE order_number=$1", n.OrderID).Scan(&oid, &state, &recurring, &start)
+	if err != nil {
+		requestLogger(ctx).Warn("subscription_order_lookup_failed")
+		return &nativeSubscription{Status: "verification_failed"}
 	}
-	if err != nil || state != "paid" || !start.After(time.Now()) {
-		writeAPIError(w, 409, "subscription_not_ready", "Verify the initial payment first and use a future billing date")
-		return
+	if !recurring || state != "paid" {
+		return nil
 	}
-	var n midtransNotice
-	if err := s.request(ctx, "GET", "https://api.sandbox.midtrans.com/v2/"+url.PathEscape(number)+"/status", nil, &n); err != nil ||
-		n.OrderID != number || n.TransactionID == "" || n.PaymentType != "credit_card" || n.SavedToken == "" ||
-		(n.Status != "settlement" && !(n.Status == "capture" && n.Fraud == "accept")) {
-		writeAPIError(w, 409, "token_unavailable", "Verified successful card payment and One Click saved token are required")
-		return
+	var existing nativeSubscription
+	err = pool.QueryRow(ctx, "SELECT COALESCE(provider_subscription_id,''),status FROM midtrans_subscriptions WHERE order_id=$1", oid).Scan(&existing.ID, &existing.Status)
+	if err == nil {
+		return &existing
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return &nativeSubscription{Status: "verification_failed"}
+	}
+	if start == nil || !start.After(time.Now()) {
+		return &nativeSubscription{Status: "schedule_expired"}
+	}
+	if !successfulSubscriptionPayment(n) || n.SavedToken == "" {
+		requestLogger(ctx).Warn("subscription_token_unavailable", "order_number", n.OrderID)
+		return &nativeSubscription{Status: "token_unavailable"}
 	}
 	if n.TokenExpiry != "" {
 		expiry, parseErr := time.ParseInLocation("2006-01-02 15:04:05", n.TokenExpiry, time.FixedZone("WIB", 7*3600))
-		if parseErr != nil || !expiry.After(start) {
-			writeAPIError(w, 409, "token_expired", "Saved token does not cover the billing start")
-			return
+		if parseErr != nil || !expiry.After(*start) {
+			return &nativeSubscription{Status: "token_expired"}
 		}
 	}
 	tx, err := pool.Begin(ctx)
 	if err != nil {
-		writeAPIError(w, 500, "database_error", "Unable to reserve subscription")
-		return
+		return &nativeSubscription{Status: "verification_failed"}
 	}
 	defer tx.Rollback(ctx)
 	var currentState, transactionID string
 	var original, paid int64
-	err = tx.QueryRow(ctx, "SELECT o.status,o.amount,p.amount,COALESCE(p.provider_transaction_id,'') FROM orders o JOIN payments p ON p.order_id=o.id WHERE o.id=$1 AND p.provider_order_id=$2 FOR UPDATE OF p,o", oid, number).Scan(&currentState, &original, &paid, &transactionID)
+	err = tx.QueryRow(ctx, "SELECT o.status,o.amount,p.amount,COALESCE(p.provider_transaction_id,'') FROM payments p JOIN orders o ON p.order_id=o.id WHERE o.id=$1 AND p.provider='midtrans' AND p.provider_order_id=$2 FOR UPDATE OF p,o", oid, n.OrderID).Scan(&currentState, &original, &paid, &transactionID)
 	amount, _, ok := verifiedPromoAmount(n, original, paid, "settlement")
 	if err != nil || currentState != "paid" || original != monthlyPrice || !ok || amount != paid || transactionID != n.TransactionID {
-		writeAPIError(w, 409, "payment_unverified", "Payment changed or could not be verified")
-		return
+		return &nativeSubscription{Status: "verification_failed"}
 	}
 	tag, err := tx.Exec(ctx, "INSERT INTO midtrans_subscriptions(order_id,status) VALUES($1,'uncertain') ON CONFLICT(order_id) DO NOTHING", oid)
 	if err != nil || tx.Commit(ctx) != nil {
-		writeAPIError(w, 500, "database_error", "Unable to reserve subscription")
-		return
+		return &nativeSubscription{Status: "verification_failed"}
 	}
 	if tag.RowsAffected() != 1 {
-		writeAPIError(w, 409, "subscription_exists", "Subscription already reserved; check status before retrying")
-		return
+		// A concurrent request already reserved the order. Never send another POST.
+		if err := pool.QueryRow(ctx, "SELECT COALESCE(provider_subscription_id,''),status FROM midtrans_subscriptions WHERE order_id=$1", oid).Scan(&existing.ID, &existing.Status); err == nil {
+			return &existing
+		}
+		return &nativeSubscription{Status: "uncertain"}
 	}
 	body := map[string]any{
-		"name": "KPI-" + strings.TrimPrefix(number, "ORD-"),
+		"name": "KPI-" + strings.TrimPrefix(n.OrderID, "ORD-"),
 		"amount": strconv.FormatInt(monthlyPrice, 10), "currency": "IDR",
 		"payment_type": "credit_card", "token": n.SavedToken,
-		"schedule": map[string]any{"interval": 1, "interval_unit": "month", "max_interval": monthlyCycles, "start_time": subscriptionTime(start)},
+		"schedule": map[string]any{"interval": 1, "interval_unit": "month", "max_interval": monthlyCycles, "start_time": subscriptionTime(*start)},
 	}
+	// Bound this second provider call; keep payment success independent of the
+	// subscription result. A timeout can mean Midtrans accepted the request.
+	providerCtx, cancelProvider := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelProvider()
 	var result nativeSubscription
-	err = s.request(ctx, "POST", "https://api.sandbox.midtrans.com/v1/subscriptions", body, &result)
+	err = s.request(providerCtx, "POST", "https://api.sandbox.midtrans.com/v1/subscriptions", body, &result)
 	if err != nil || result.ID == "" || result.Status != "active" {
-		writeAPIError(w, 502, "subscription_uncertain", "Subscription outcome is uncertain; reconcile in Midtrans before retrying")
-		return
+		requestLogger(ctx).Warn("subscription_creation_uncertain", "order_number", n.OrderID)
+		return &nativeSubscription{Status: "uncertain"}
 	}
-	saveCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	saveCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if _, err := pool.Exec(saveCtx, "UPDATE midtrans_subscriptions SET provider_subscription_id=$2,status='active' WHERE order_id=$1", oid, result.ID); err != nil {
-		writeAPIError(w, 500, "subscription_uncertain", "Provider acknowledged subscription; reconcile local record")
-		return
+		return &nativeSubscription{Status: "uncertain"}
 	}
-	writeJSON(w, 201, result)
+	return &result
+}
+
+func successfulSubscriptionPayment(n midtransNotice) bool {
+	return n.TransactionID != "" && n.PaymentType == "credit_card" &&
+		(n.Status == "settlement" || (n.Status == "capture" && n.Fraud == "accept"))
 }
 
 func (s snapClient) nativeSubscriptionStatus(w http.ResponseWriter, r *http.Request, pool *pgxpool.Pool) {
