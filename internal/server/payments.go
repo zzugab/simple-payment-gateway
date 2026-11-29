@@ -102,9 +102,9 @@ func registerPaymentRoutes(r chi.Router, pool *pgxpool.Pool) {
 		}
 		defer tx.Rollback(ctx)
 		var orderID, state string
-		var amount int64
+		var amount, subtotal, discount int64
 		var name, email, phone, description string
-		err = tx.QueryRow(ctx, "SELECT o.id,o.status,o.amount,COALESCE(o.customer_snapshot->>'name',c.full_name,'Customer'),COALESCE(o.customer_snapshot->>'email',c.email,''),COALESCE(o.customer_snapshot->>'phone',c.phone,''),COALESCE(o.description,'') FROM orders o LEFT JOIN customers c ON c.id=o.customer_id WHERE o.order_number=$1 FOR UPDATE OF o", number).Scan(&orderID, &state, &amount, &name, &email, &phone, &description)
+		err = tx.QueryRow(ctx, "SELECT o.id,o.status,o.amount,o.subtotal,o.discount_amount,COALESCE(o.customer_snapshot->>'name',c.full_name,'Customer'),COALESCE(o.customer_snapshot->>'email',c.email,''),COALESCE(o.customer_snapshot->>'phone',c.phone,''),COALESCE(o.description,'') FROM orders o LEFT JOIN customers c ON c.id=o.customer_id WHERE o.order_number=$1 FOR UPDATE OF o", number).Scan(&orderID, &state, &amount, &subtotal, &discount, &name, &email, &phone, &description)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeAPIError(w, 404, "order_not_found", "Order was not found")
 			return
@@ -137,11 +137,11 @@ func registerPaymentRoutes(r chi.Router, pool *pgxpool.Pool) {
 			return
 		}
 		items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[orderItem])
-		if err != nil || validateItems(items, amount) != nil {
+		if err != nil || validateItems(items, subtotal) != nil || discount < 0 || subtotal-discount != amount {
 			writeAPIError(w, 500, "invalid_order_items", "Unable to validate order items")
 			return
 		}
-		payload := snapPayload(number, amount, name, email, phone, description, items)
+		payload := discountedSnapPayload(number, subtotal, discount, name, email, phone, description, items)
 		err = tx.QueryRow(ctx, "INSERT INTO payments(order_id,provider_order_id,amount) VALUES($1,$2,$3) RETURNING id,status", orderID, number, amount).Scan(&p.PaymentID, &p.Status)
 		if err == nil {
 			_, err = tx.Exec(ctx, "INSERT INTO payment_attempts(payment_id,attempt_number) VALUES($1,1)", p.PaymentID)
