@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -79,9 +80,9 @@ func discountedSnapPayload(number string, subtotal, discount int64, name, email,
 }
 
 type subscriptionResponse struct {
-	Plan string `json:"plan"`
-	Status string `json:"status"`
-	StartsAt *time.Time `json:"startsAt,omitempty"`
+	Plan      string     `json:"plan"`
+	Status    string     `json:"status"`
+	StartsAt  *time.Time `json:"startsAt,omitempty"`
 	ExpiresAt *time.Time `json:"expiresAt,omitempty"`
 }
 
@@ -123,5 +124,26 @@ func subscriptionHandler(pool *pgxpool.Pool) http.HandlerFunc {
 			return
 		}
 		writeJSON(w, 200, subscriptionState(plan, state, days, paidAt, time.Now()))
+	}
+}
+
+func promoQuoteHandler(pool *pgxpool.Pool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		code := normalizeCode(chi.URLParam(r, "code"))
+		subtotal, err := strconv.ParseInt(r.URL.Query().Get("subtotal"), 10, 64)
+		if err != nil || subtotal < 1 || subtotal > maxLabAmount || code == "" || len(code) > 32 {
+			writeAPIError(w, 422, "validation_error", "Invalid promo code or subtotal")
+			return
+		}
+		discount, err := loadDiscount(r.Context(), pool, code, subtotal)
+		if errors.Is(err, errInvalidPromo) {
+			writeAPIError(w, 422, "invalid_promo", err.Error())
+			return
+		}
+		if err != nil {
+			writeAPIError(w, 500, "database_error", "Unable to quote promo")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"promoCode": code, "subtotal": subtotal, "discountAmount": discount, "amount": subtotal - discount})
 	}
 }
