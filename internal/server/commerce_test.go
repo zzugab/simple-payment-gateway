@@ -8,8 +8,8 @@ import (
 func TestPromoDiscount(t *testing.T) {
 	for _, tc := range []struct {
 		subtotal int64
-		want int64
-		fail bool
+		want     int64
+		fail     bool
 	}{
 		{130000, 13000, false},
 		{99000, 9900, false},
@@ -24,7 +24,7 @@ func TestPromoDiscount(t *testing.T) {
 }
 
 func TestDiscountedSnapPayload(t *testing.T) {
-	p := discountedSnapPayload("ORD-1", 99000, 9900, "Customer", "", "", "", []orderItem{{ID:"KPI-MONTH", Name:"KPI", Price:99000, Quantity:1}})
+	p := discountedSnapPayload("ORD-1", 99000, 9900, "Customer", "", "", "", []orderItem{{ID: "KPI-MONTH", Name: "KPI", Price: 99000, Quantity: 1}})
 	if p["transaction_details"].(map[string]any)["gross_amount"] != int64(89100) {
 		t.Fatal("incorrect gross amount")
 	}
@@ -57,7 +57,7 @@ func TestSubscriptionRejectsChangedPrice(t *testing.T) {
 	req := validCreateOrderRequest()
 	req.SubscriptionPlan = kpiPlan
 	req.Amount = 1000
-	req.Items = []orderItem{{ID:"KPI-MONTH", Name:"KPI", Price:1000, Quantity:1}}
+	req.Items = []orderItem{{ID: "KPI-MONTH", Name: "KPI", Price: 1000, Quantity: 1}}
 	if err := req.validate(); err == nil {
 		t.Fatal("modified subscription price accepted")
 	}
