@@ -10,3 +10,7 @@ Use a fresh Sandbox server key, APP_ENV=development, and Docker Compose's localh
 - Native promo evidence requires promo_details.original_amount and code from the authenticated provider response. If absent, mismatched amounts fail closed. The order amount is the original price; payment amount is the verified charged price.
 - Migration 000004 is retained for existing local databases; its internal promo features are no longer exposed. Migration 000005 adds native fields. Old pending internally discounted orders are not payable in this version; create fresh Sandbox orders.
 - No auth, recurring-payment webhook processing or automatic reconciliation yet. Do not publish this lab or deploy to staging.
+
+## Subscription details panel
+
+After verified payment and registration, the checkout fetches GET /api/v1/orders/{orderNumber}/subscription automatically. The endpoint allowlists safe fields from Midtrans Get Subscription and adds the original payment record from PostgreSQL. The panel shows provider status, amount, schedule (WIB), billing cycle when present, and successful recurring transaction IDs. Missing data is shown as unavailable; individual recurring amounts and timestamps are not inferred. The next scheduled charge is not shown as a completed payment. Disable is only shown after a successful active-status check. Refresh is a read operation; it does not register or charge a subscription. No card tokens, raw provider JSON or customer details are returned.

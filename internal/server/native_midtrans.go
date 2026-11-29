@@ -81,6 +81,40 @@ type nativeSubscription struct {
 	Status string `json:"status"`
 }
 
+// Only allowlisted fields from Midtrans are decoded and exposed to the lab UI.
+// In particular, token, customer_details and metadata are intentionally omitted.
+type subscriptionDetails struct {
+	nativeSubscription
+	Name           string                `json:"name,omitempty"`
+	Amount         string                `json:"amount,omitempty"`
+	Currency       string                `json:"currency,omitempty"`
+	CreatedAt      string                `json:"created_at,omitempty"`
+	PaymentType    string                `json:"payment_type,omitempty"`
+	Schedule       *subscriptionSchedule `json:"schedule,omitempty"`
+	TransactionIDs []string              `json:"transaction_ids,omitempty"`
+	InitialPayment *initialPaymentDetail `json:"initial_payment,omitempty"`
+	Verified       bool                  `json:"verified"`
+}
+
+type subscriptionSchedule struct {
+	Interval            int    `json:"interval"`
+	IntervalUnit        string `json:"interval_unit"`
+	MaxInterval         *int   `json:"max_interval,omitempty"`
+	CurrentInterval     *int   `json:"current_interval,omitempty"`
+	StartTime           string `json:"start_time,omitempty"`
+	PreviousExecutionAt string `json:"previous_execution_at,omitempty"`
+	NextExecutionAt     string `json:"next_execution_at,omitempty"`
+}
+
+type initialPaymentDetail struct {
+	Amount        int64      `json:"amount"`
+	Currency      string     `json:"currency"`
+	Status        string     `json:"status"`
+	PaidAt        *time.Time `json:"paid_at,omitempty"`
+	TransactionID string     `json:"transaction_id,omitempty"`
+	PromoCode     string     `json:"promo_code,omitempty"`
+}
+
 // ensureNativeSubscription runs only after the initial payment was independently
 // verified and committed. The unique order_id reservation prevents double
 // registration even when a webhook and a browser refresh arrive concurrently.
@@ -173,12 +207,15 @@ func successfulSubscriptionPayment(n midtransNotice) bool {
 }
 
 func (s snapClient) nativeSubscriptionStatus(w http.ResponseWriter, r *http.Request, pool *pgxpool.Pool) {
+	w.Header().Set("Cache-Control", "no-store")
 	if !nativeLabEnabled() {
 		writeAPIError(w, 403, "lab_only", "Local Sandbox lab only")
 		return
 	}
-	var result nativeSubscription
-	err := pool.QueryRow(r.Context(), "SELECT COALESCE(s.provider_subscription_id,''),s.status FROM midtrans_subscriptions s JOIN orders o ON o.id=s.order_id WHERE o.order_number=$1", chi.URLParam(r, "orderNumber")).Scan(&result.ID, &result.Status)
+	ctx := r.Context()
+	number := chi.URLParam(r, "orderNumber")
+	var result subscriptionDetails
+	err := pool.QueryRow(ctx, "SELECT COALESCE(s.provider_subscription_id,''),s.status FROM midtrans_subscriptions s JOIN orders o ON o.id=s.order_id WHERE o.order_number=$1", number).Scan(&result.ID, &result.Status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeAPIError(w, 404, "subscription_not_found", "Subscription is not registered")
 		return
@@ -188,12 +225,21 @@ func (s snapClient) nativeSubscriptionStatus(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if result.ID != "" {
-		var remote nativeSubscription
-		if err := s.request(r.Context(), "GET", "https://api.sandbox.midtrans.com/v1/subscriptions/"+url.PathEscape(result.ID), nil, &remote); err != nil || remote.ID != result.ID {
+		var remote subscriptionDetails
+		if err := s.request(ctx, "GET", "https://api.sandbox.midtrans.com/v1/subscriptions/"+url.PathEscape(result.ID), nil, &remote); err != nil || remote.ID != result.ID || (remote.Status != "active" && remote.Status != "inactive") {
 			writeAPIError(w, 502, "provider_unverified", "Unable to verify subscription")
 			return
 		}
 		result = remote
+		result.Verified = true
+	}
+	var initial initialPaymentDetail
+	err = pool.QueryRow(ctx, "SELECT p.amount,p.currency,p.status,p.paid_at,COALESCE(p.provider_transaction_id,''),COALESCE(p.promo_code,'') FROM payments p JOIN orders o ON o.id=p.order_id WHERE o.order_number=$1 AND p.provider='midtrans' ORDER BY p.created_at LIMIT 1", number).Scan(&initial.Amount, &initial.Currency, &initial.Status, &initial.PaidAt, &initial.TransactionID, &initial.PromoCode)
+	if err == nil {
+		result.InitialPayment = &initial
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		writeAPIError(w, 500, "database_error", "Unable to read initial payment")
+		return
 	}
 	writeJSON(w, 200, result)
 }
