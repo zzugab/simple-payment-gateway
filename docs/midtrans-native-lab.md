@@ -14,3 +14,9 @@ Use a fresh Sandbox server key, APP_ENV=development, and Docker Compose's localh
 ## Subscription details panel
 
 After verified payment and registration, the checkout fetches GET /api/v1/orders/{orderNumber}/subscription automatically. The endpoint allowlists safe fields from Midtrans Get Subscription and adds the original payment record from PostgreSQL. The panel shows provider status, amount, schedule (WIB), billing cycle when present, and successful recurring transaction IDs. Missing data is shown as unavailable; individual recurring amounts and timestamps are not inferred. The next scheduled charge is not shown as a completed payment. Disable is only shown after a successful active-status check. Refresh is a read operation; it does not register or charge a subscription. No card tokens, raw provider JSON or customer details are returned.
+
+## Native voucher input
+
+Create and activate a voucher campaign in Midtrans Sandbox Promo Management. The optional checkout promo field is saved as orders.metadata.requested_promo_code and sent to Snap as custom_field1. This is not automatic redemption or a promo validation API. Customers copy and re-enter the voucher on the hosted Snap page, where Midtrans applies eligibility and discounts. If desired, enable "Allow redemptions if matches custom fields" on the campaign to require a matching custom field. The original order amount stays unchanged; only verified provider promo evidence can change the recorded payment amount. No internal promo table lookup, new migration or local discount is used. Use a fresh order if changing a previously issued Snap transaction's voucher.
+
+References: https://docs.midtrans.com/docs/promo-management and https://docs.midtrans.com/reference/request-body-json-parameter.

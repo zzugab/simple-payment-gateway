@@ -58,3 +58,45 @@ func TestSubscriptionDetailsAllowlist(t *testing.T) {
 		t.Fatalf("unsafe or incomplete response: %s", data)
 	}
 }
+
+func TestNativePromoCustomField(t *testing.T) {
+	payload := snapPayload("ORD-1", 99000, "Test", "test@example.com", "", "KPI", nil)
+	attachNativePromo(payload, "KPI10")
+	if payload["custom_field1"] != "KPI10" {
+		t.Fatal("voucher custom field missing")
+	}
+	if payload["transaction_details"].(map[string]any)["gross_amount"] != int64(99000) {
+		t.Fatal("requested voucher must not change the order amount")
+	}
+	empty := map[string]any{}
+	attachNativePromo(empty, "")
+	if len(empty) != 0 {
+		t.Fatal("empty voucher must be omitted")
+	}
+}
+
+func TestNativePromoValidationAndHash(t *testing.T) {
+	t.Setenv("APP_ENV", "development")
+	t.Setenv("MIDTRANS_SERVER_KEY", "SB-Mid-server-test")
+	req := validCreateOrderRequest()
+	req.PromoCode = "  KPI10  "
+	if err := req.validate(); err != nil {
+		t.Fatal(err)
+	}
+	if req.PromoCode != "KPI10" {
+		t.Fatal("voucher whitespace not trimmed")
+	}
+	first, err := req.hash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.PromoCode = "KPI20"
+	second, err := req.hash()
+	if err != nil || first == second {
+		t.Fatal("voucher must affect the idempotency hash")
+	}
+	req.PromoCode = strings.Repeat("X", 256)
+	if err := req.validate(); err == nil {
+		t.Fatal("oversized voucher accepted")
+	}
+}

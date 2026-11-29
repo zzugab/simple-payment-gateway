@@ -35,6 +35,7 @@ type createOrderRequest struct {
 	Description string      `json:"description"`
 	Items       []orderItem `json:"items,omitempty"`
 	Recurring   bool        `json:"recurring,omitempty"`
+	PromoCode   string      `json:"promoCode,omitempty"`
 }
 
 type orderResponse struct {
@@ -61,6 +62,13 @@ func (req *createOrderRequest) validate() error {
 	req.Customer.Phone = strings.TrimSpace(req.Customer.Phone)
 	req.Currency = strings.ToUpper(strings.TrimSpace(req.Currency))
 	req.Description = strings.TrimSpace(req.Description)
+	req.PromoCode = strings.TrimSpace(req.PromoCode)
+	if len(req.PromoCode) > 255 || strings.ContainsAny(req.PromoCode, "\r\n\t\x00") {
+		return errors.New("promoCode must be at most 255 bytes and contain no control separators")
+	}
+	if req.PromoCode != "" && !nativeLabEnabled() {
+		return errors.New("native promo lab requires development and a Sandbox key")
+	}
 
 	if req.Customer.Name == "" || len(req.Customer.Name) > 120 {
 		return errors.New("customer.name is required and must be at most 120 characters")
@@ -235,10 +243,10 @@ func persistOrder(ctx context.Context, pool *pgxpool.Pool, key, requestHash stri
 	var orderID string
 	var response orderResponse
 	err = tx.QueryRow(ctx, `
-		INSERT INTO orders (order_number, customer_id, amount, currency, status, description, customer_snapshot, subtotal, recurring_requested, recurring_start_at)
-		VALUES ($1, $2, $3, $4, 'pending', NULLIF($5, ''), $6, $3, $7, $8)
+		INSERT INTO orders (order_number, customer_id, amount, currency, status, description, customer_snapshot, subtotal, recurring_requested, recurring_start_at, metadata)
+		VALUES ($1, $2, $3, $4, 'pending', NULLIF($5, ''), $6, $3, $7, $8, jsonb_build_object('requested_promo_code', $9::text))
 		RETURNING id, order_number, amount, currency, status, COALESCE(description, ''), created_at
-	`, orderNumber, customerID, req.Amount, req.Currency, req.Description, snapshot, req.Recurring, recurringStart).Scan(
+	`, orderNumber, customerID, req.Amount, req.Currency, req.Description, snapshot, req.Recurring, recurringStart, req.PromoCode).Scan(
 		&orderID, &response.OrderNumber, &response.Amount, &response.Currency,
 		&response.Status, &response.Description, &response.CreatedAt,
 	)
