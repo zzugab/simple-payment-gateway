@@ -108,10 +108,10 @@ func registerPaymentRoutes(r chi.Router, pool *pgxpool.Pool) {
 		defer tx.Rollback(ctx)
 		var orderID, state string
 		var amount int64
-		var name, email, phone, description, customerID, requestedPromo string
+		var name, email, phone, description, customerID string
 		var recurring bool
 		var start *time.Time
-		err = tx.QueryRow(ctx, "SELECT o.id,o.status,o.amount,COALESCE(o.customer_snapshot->>'name',c.full_name,'Customer'),COALESCE(o.customer_snapshot->>'email',c.email,''),COALESCE(o.customer_snapshot->>'phone',c.phone,''),COALESCE(o.description,''),COALESCE(o.customer_id::text,''),o.recurring_requested,o.recurring_start_at,COALESCE(o.metadata->>'requested_promo_code','') FROM orders o LEFT JOIN customers c ON c.id=o.customer_id WHERE o.order_number=$1 FOR UPDATE OF o", number).Scan(&orderID, &state, &amount, &name, &email, &phone, &description, &customerID, &recurring, &start, &requestedPromo)
+		err = tx.QueryRow(ctx, "SELECT o.id,o.status,o.amount,COALESCE(o.customer_snapshot->>'name',c.full_name,'Customer'),COALESCE(o.customer_snapshot->>'email',c.email,''),COALESCE(o.customer_snapshot->>'phone',c.phone,''),COALESCE(o.description,''),COALESCE(o.customer_id::text,''),o.recurring_requested,o.recurring_start_at FROM orders o LEFT JOIN customers c ON c.id=o.customer_id WHERE o.order_number=$1 FOR UPDATE OF o", number).Scan(&orderID, &state, &amount, &name, &email, &phone, &description, &customerID, &recurring, &start)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeAPIError(w, 404, "order_not_found", "Order was not found")
 			return
@@ -149,13 +149,6 @@ func registerPaymentRoutes(r chi.Router, pool *pgxpool.Pool) {
 			return
 		}
 		payload := snapPayload(number, amount, name, email, phone, description, items)
-		if requestedPromo != "" {
-			if !nativeLabEnabled() {
-				writeAPIError(w, 403, "lab_only", "Native promo is available in the local Sandbox lab only")
-				return
-			}
-			attachNativePromo(payload, requestedPromo)
-		}
 		if recurring {
 			if !nativeLabEnabled() || start == nil || !start.After(time.Now()) || customerID == "" {
 				writeAPIError(w, 409, "recurring_unavailable", "Recurring requires local Sandbox and a future billing date")
@@ -481,12 +474,4 @@ func providerDiagnostic(err error) string {
 		return "Midtrans request timed out"
 	}
 	return "Midtrans connection or response error"
-}
-
-// A requested voucher is a custom field, not a confirmed discount. Snap validates
-// redemption and its optional custom-field matching rule on the hosted page.
-func attachNativePromo(payload map[string]any, code string) {
-	if code != "" {
-		payload["custom_field1"] = code
-	}
 }
