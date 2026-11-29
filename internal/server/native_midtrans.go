@@ -178,7 +178,7 @@ func (s snapClient) ensureNativeSubscription(ctx context.Context, pool *pgxpool.
 		return &nativeSubscription{Status: "uncertain"}
 	}
 	body := map[string]any{
-		"name": "KPI-" + strings.TrimPrefix(n.OrderID, "ORD-"),
+		"name":   "KPI-" + strings.TrimPrefix(n.OrderID, "ORD-"),
 		"amount": strconv.FormatInt(monthlyPrice, 10), "currency": "IDR",
 		"payment_type": "credit_card", "token": n.SavedToken,
 		"schedule": map[string]any{"interval": 1, "interval_unit": "month", "max_interval": monthlyCycles, "start_time": subscriptionTime(*start)},
