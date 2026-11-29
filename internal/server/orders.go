@@ -34,6 +34,7 @@ type createOrderRequest struct {
 	Currency    string      `json:"currency"`
 	Description string      `json:"description"`
 	Items       []orderItem `json:"items,omitempty"`
+	Recurring   bool        `json:"recurring,omitempty"`
 }
 
 type orderResponse struct {
@@ -75,6 +76,9 @@ func (req *createOrderRequest) validate() error {
 		return errors.New("customer.phone must be at most 32 characters")
 	}
 	if err := validateItems(req.Items, req.Amount); err != nil {
+		return err
+	}
+	if err := validateRecurring(req); err != nil {
 		return err
 	}
 	if req.Currency == "" {
@@ -223,13 +227,18 @@ func persistOrder(ctx context.Context, pool *pgxpool.Pool, key, requestHash stri
 	if err != nil {
 		return orderResponse{}, 0, err
 	}
+	var recurringStart *time.Time
+	if req.Recurring {
+		start := time.Now().In(time.FixedZone("WIB", 7*3600)).AddDate(0, 1, 0).Truncate(time.Second)
+		recurringStart = &start
+	}
 	var orderID string
 	var response orderResponse
 	err = tx.QueryRow(ctx, `
-		INSERT INTO orders (order_number, customer_id, amount, currency, status, description, customer_snapshot)
-		VALUES ($1, $2, $3, $4, 'pending', NULLIF($5, ''), $6)
+		INSERT INTO orders (order_number, customer_id, amount, currency, status, description, customer_snapshot, subtotal, recurring_requested, recurring_start_at)
+		VALUES ($1, $2, $3, $4, 'pending', NULLIF($5, ''), $6, $3, $7, $8)
 		RETURNING id, order_number, amount, currency, status, COALESCE(description, ''), created_at
-	`, orderNumber, customerID, req.Amount, req.Currency, req.Description, snapshot).Scan(
+	`, orderNumber, customerID, req.Amount, req.Currency, req.Description, snapshot, req.Recurring, recurringStart).Scan(
 		&orderID, &response.OrderNumber, &response.Amount, &response.Currency,
 		&response.Status, &response.Description, &response.CreatedAt,
 	)
