@@ -37,8 +37,6 @@ func NewRouter(pool *pgxpool.Pool) http.Handler {
 	r.Route("/api/v1", func(r chi.Router) {
 		r.Post("/orders", createOrderHandler(pool))
 		r.Get("/orders/{orderNumber}", getOrderHandler(pool))
-		r.Get("/orders/{orderNumber}/subscription", subscriptionHandler(pool))
-		r.Get("/promos/{code}", promoQuoteHandler(pool))
 		registerPaymentRoutes(r, pool)
 	})
 

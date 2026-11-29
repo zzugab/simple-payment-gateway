@@ -39,6 +39,8 @@ func (s snapClient) request(ctx context.Context, method, endpoint string, body a
 	operation := "snap_create"
 	if strings.HasSuffix(endpoint, "/status") {
 		operation = "status"
+	} else if strings.Contains(endpoint, "/v1/subscriptions") {
+		operation = "subscription"
 	} else if strings.HasSuffix(endpoint, "/refund") {
 		operation = "refund"
 	}
@@ -82,6 +84,8 @@ type paymentResponse struct {
 	PaymentID   string `json:"paymentId"`
 	OrderNumber string `json:"orderNumber"`
 	Status      string `json:"status"`
+	Amount      int64  `json:"amount,omitempty"`
+	PromoCode   string `json:"promoCode,omitempty"`
 	SnapToken   string `json:"snapToken,omitempty"`
 	RedirectURL string `json:"redirectUrl,omitempty"`
 }
@@ -102,9 +106,11 @@ func registerPaymentRoutes(r chi.Router, pool *pgxpool.Pool) {
 		}
 		defer tx.Rollback(ctx)
 		var orderID, state string
-		var amount, subtotal, discount int64
-		var name, email, phone, description string
-		err = tx.QueryRow(ctx, "SELECT o.id,o.status,o.amount,o.subtotal,o.discount_amount,COALESCE(o.customer_snapshot->>'name',c.full_name,'Customer'),COALESCE(o.customer_snapshot->>'email',c.email,''),COALESCE(o.customer_snapshot->>'phone',c.phone,''),COALESCE(o.description,'') FROM orders o LEFT JOIN customers c ON c.id=o.customer_id WHERE o.order_number=$1 FOR UPDATE OF o", number).Scan(&orderID, &state, &amount, &subtotal, &discount, &name, &email, &phone, &description)
+		var amount int64
+		var name, email, phone, description, customerID string
+		var recurring bool
+		var start *time.Time
+		err = tx.QueryRow(ctx, "SELECT o.id,o.status,o.amount,COALESCE(o.customer_snapshot->>'name',c.full_name,'Customer'),COALESCE(o.customer_snapshot->>'email',c.email,''),COALESCE(o.customer_snapshot->>'phone',c.phone,''),COALESCE(o.description,''),COALESCE(o.customer_id::text,''),o.recurring_requested,o.recurring_start_at FROM orders o LEFT JOIN customers c ON c.id=o.customer_id WHERE o.order_number=$1 FOR UPDATE OF o", number).Scan(&orderID, &state, &amount, &name, &email, &phone, &description, &customerID, &recurring, &start)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeAPIError(w, 404, "order_not_found", "Order was not found")
 			return
@@ -137,11 +143,19 @@ func registerPaymentRoutes(r chi.Router, pool *pgxpool.Pool) {
 			return
 		}
 		items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[orderItem])
-		if err != nil || validateItems(items, subtotal) != nil || discount < 0 || subtotal-discount != amount {
+		if err != nil || validateItems(items, amount) != nil {
 			writeAPIError(w, 500, "invalid_order_items", "Unable to validate order items")
 			return
 		}
-		payload := discountedSnapPayload(number, subtotal, discount, name, email, phone, description, items)
+		payload := snapPayload(number, amount, name, email, phone, description, items)
+		if recurring {
+			if !nativeLabEnabled() || start == nil || !start.After(time.Now()) || customerID == "" {
+				writeAPIError(w, 409, "recurring_unavailable", "Recurring requires local Sandbox and a future billing date")
+				return
+			}
+			recurringSnap(payload, *start)
+			payload["user_id"] = customerID
+		}
 		err = tx.QueryRow(ctx, "INSERT INTO payments(order_id,provider_order_id,amount) VALUES($1,$2,$3) RETURNING id,status", orderID, number, amount).Scan(&p.PaymentID, &p.Status)
 		if err == nil {
 			_, err = tx.Exec(ctx, "INSERT INTO payment_attempts(payment_id,attempt_number) VALUES($1,1)", p.PaymentID)
@@ -201,19 +215,32 @@ func registerPaymentRoutes(r chi.Router, pool *pgxpool.Pool) {
 		s.refund(w, r, pool)
 	})
 	r.Get("/orders/{orderNumber}/refunds", listRefunds(pool))
+	r.Post("/orders/{orderNumber}/subscription", func(w http.ResponseWriter, r *http.Request) {
+		s.createNativeSubscription(w, r, pool)
+	})
+	r.Get("/orders/{orderNumber}/subscription", func(w http.ResponseWriter, r *http.Request) {
+		s.nativeSubscriptionStatus(w, r, pool)
+	})
+	r.Post("/orders/{orderNumber}/subscription/cancel", func(w http.ResponseWriter, r *http.Request) {
+		s.cancelNativeSubscription(w, r, pool)
+	})
 	r.Post("/webhooks/midtrans", func(w http.ResponseWriter, r *http.Request) {
 		s.webhook(w, r, pool)
 	})
 }
 
 type midtransNotice struct {
-	OrderID       string `json:"order_id"`
-	StatusCode    string `json:"status_code"`
-	GrossAmount   string `json:"gross_amount"`
-	Signature     string `json:"signature_key"`
-	Status        string `json:"transaction_status"`
-	Fraud         string `json:"fraud_status"`
-	TransactionID string `json:"transaction_id"`
+	OrderID       string       `json:"order_id"`
+	StatusCode    string       `json:"status_code"`
+	GrossAmount   string       `json:"gross_amount"`
+	Signature     string       `json:"signature_key"`
+	Status        string       `json:"transaction_status"`
+	Fraud         string       `json:"fraud_status"`
+	TransactionID string       `json:"transaction_id"`
+	PaymentType   string       `json:"payment_type"`
+	SavedToken    string       `json:"saved_token_id"`
+	TokenExpiry   string       `json:"saved_token_id_expired_at"`
+	Promo         *nativePromo `json:"promo_details"`
 }
 
 func validNotice(n midtransNotice, key string) bool {
@@ -278,11 +305,6 @@ func (s snapClient) webhook(w http.ResponseWriter, r *http.Request, pool *pgxpoo
 		writeAPIError(w, 502, "provider_unverified", "Unable to verify provider status")
 		return
 	}
-	amount, err := rupiah(n.GrossAmount)
-	if err != nil {
-		writeAPIError(w, 400, "invalid_amount", "Invalid amount")
-		return
-	}
 	ctx := r.Context()
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -291,8 +313,9 @@ func (s snapClient) webhook(w http.ResponseWriter, r *http.Request, pool *pgxpoo
 	}
 	defer tx.Rollback(ctx)
 	var pid, oid, old string
-	var expected int64
-	err = tx.QueryRow(ctx, "SELECT id,order_id,status,amount FROM payments WHERE provider='midtrans' AND provider_order_id=$1 FOR UPDATE", n.OrderID).Scan(&pid, &oid, &old, &expected)
+	var expected, original int64
+	var transactionID string
+	err = tx.QueryRow(ctx, "SELECT p.id,p.order_id,p.status,p.amount,o.amount,COALESCE(p.provider_transaction_id,'') FROM payments p JOIN orders o ON o.id=p.order_id WHERE p.provider='midtrans' AND p.provider_order_id=$1 FOR UPDATE OF p", n.OrderID).Scan(&pid, &oid, &old, &expected, &original, &transactionID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeAPIError(w, 404, "payment_not_found", "Payment was not found")
 		return
@@ -301,12 +324,15 @@ func (s snapClient) webhook(w http.ResponseWriter, r *http.Request, pool *pgxpoo
 		writeAPIError(w, 500, "database_error", "Unable to read payment")
 		return
 	}
-	if amount != expected {
-		writeAPIError(w, 409, "amount_mismatch", "Amount does not match")
+	amount, promoCode, valid := verifiedPromoAmount(n, original, expected, old)
+	if !valid || (amount != original && !nativeLabEnabled()) || (transactionID != "" && transactionID != n.TransactionID) {
+		writeAPIError(w, 409, "amount_mismatch", "Provider amount or transaction does not match")
 		return
 	}
 	eventHash := sha512.Sum512(raw)
-	tag, err := tx.Exec(ctx, "INSERT INTO webhook_events(provider,event_key,provider_order_id,signature_valid,payload,processing_status,processed_at) VALUES('midtrans',$1,$2,true,$3,'processed',NOW()) ON CONFLICT(provider,event_key) DO NOTHING", hex.EncodeToString(eventHash[:]), n.OrderID, string(raw))
+	// Never persist saved card tokens in webhook history.
+	safePayload, _ := json.Marshal(map[string]any{"order_id": n.OrderID, "transaction_id": n.TransactionID, "transaction_status": n.Status, "gross_amount": n.GrossAmount, "promo_details": n.Promo})
+	tag, err := tx.Exec(ctx, "INSERT INTO webhook_events(provider,event_key,provider_order_id,signature_valid,payload,processing_status,processed_at) VALUES('midtrans',$1,$2,true,$3,'processed',NOW()) ON CONFLICT(provider,event_key) DO NOTHING", hex.EncodeToString(eventHash[:]), n.OrderID, safePayload)
 	if err != nil {
 		writeAPIError(w, 500, "database_error", "Unable to record notification")
 		return
@@ -316,6 +342,13 @@ func (s snapClient) webhook(w http.ResponseWriter, r *http.Request, pool *pgxpoo
 		return
 	}
 	next, orderState := nextPayment(old, n)
+	if amount != expected || promoCode != "" {
+		_, err = tx.Exec(ctx, "UPDATE payments SET amount=$2,promo_code=NULLIF($3,'') WHERE id=$1", pid, amount, promoCode)
+		if err != nil {
+			writeAPIError(w, 500, "database_error", "Unable to save verified promo")
+			return
+		}
+	}
 	if next != old || orderState != "" {
 		_, err = tx.Exec(ctx, "UPDATE payments SET status=$2,provider_transaction_id=$3,paid_at=CASE WHEN $4 IN ('paid','refunded','partially_refunded') THEN COALESCE(paid_at,NOW()) ELSE paid_at END,updated_at=NOW() WHERE id=$1", pid, next, n.TransactionID, orderState)
 		if err == nil {
@@ -358,11 +391,6 @@ func (s snapClient) refreshPayment(w http.ResponseWriter, r *http.Request, pool 
 		writeAPIError(w, 502, "provider_unverified", "Unable to confirm current payment status")
 		return
 	}
-	amount, err := rupiah(n.GrossAmount)
-	if err != nil {
-		writeAPIError(w, 502, "invalid_amount", "Invalid provider amount")
-		return
-	}
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		writeAPIError(w, 500, "database_error", "Unable to refresh payment")
@@ -370,15 +398,24 @@ func (s snapClient) refreshPayment(w http.ResponseWriter, r *http.Request, pool 
 	}
 	defer tx.Rollback(ctx)
 	var oid, old string
-	var expected int64
-	err = tx.QueryRow(ctx, "SELECT order_id,status,amount FROM payments WHERE id=$1 FOR UPDATE", p.PaymentID).Scan(&oid, &old, &expected)
+	var expected, original int64
+	var transactionID string
+	err = tx.QueryRow(ctx, "SELECT p.order_id,p.status,p.amount,o.amount,COALESCE(p.provider_transaction_id,'') FROM payments p JOIN orders o ON o.id=p.order_id WHERE p.id=$1 FOR UPDATE OF p", p.PaymentID).Scan(&oid, &old, &expected, &original, &transactionID)
 	if err != nil {
 		writeAPIError(w, 500, "database_error", "Unable to read payment")
 		return
 	}
-	if amount != expected {
-		writeAPIError(w, 409, "amount_mismatch", "Amount does not match")
+	amount, promoCode, valid := verifiedPromoAmount(n, original, expected, old)
+	if !valid || (amount != original && !nativeLabEnabled()) || (transactionID != "" && transactionID != n.TransactionID) {
+		writeAPIError(w, 409, "amount_mismatch", "Provider amount or transaction does not match")
 		return
+	}
+	if amount != expected || promoCode != "" {
+		_, err = tx.Exec(ctx, "UPDATE payments SET amount=$2,promo_code=NULLIF($3,'') WHERE id=$1", p.PaymentID, amount, promoCode)
+		if err != nil {
+			writeAPIError(w, 500, "database_error", "Unable to save verified promo")
+			return
+		}
 	}
 	next, orderState := nextPayment(old, n)
 	if old == "cancel" && n.Status == "cancel" {
@@ -404,7 +441,7 @@ func (s snapClient) refreshPayment(w http.ResponseWriter, r *http.Request, pool 
 		writeAPIError(w, 500, "database_error", "Unable to save payment status")
 		return
 	}
-	p.Status = next
+	p.Status, p.Amount, p.PromoCode = next, amount, promoCode
 	writeJSON(w, 200, p)
 }
 
